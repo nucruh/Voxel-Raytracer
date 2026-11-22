@@ -5,14 +5,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
 using static System.Runtime.InteropServices.JavaScript.JSType;
+using static Voxel_Raytracer.Config;
 
 namespace Voxel_Raytracer
 {
     public class Interactions
     {
-
-        private static Config config => Config.Instance;
-        static int chunkSize => config.chunkSize;
 
         public static void HandleBlockSelection(KeyboardState input)
         {

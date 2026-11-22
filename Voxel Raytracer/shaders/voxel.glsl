@@ -1,630 +1,627 @@
 ﻿#version 430 core
-out vec4 FragColor;
 
-uniform vec2 iResolution;
+//layout(location = 0) out vec4 FragColor;
+layout(location = 0) out vec4 colorHistory_out;
+layout(location = 2) out vec4 albedo_out;
+layout(location = 3) out vec4 direct_out;
+layout(location = 4) out vec4 global_illumination_out;
+layout(location = 5) out vec4 normal_out;
+
+
 uniform float iTime;
-
+uniform vec2 iResolution;
 uniform vec3 uCamPos;
 uniform vec3 uCamForward;
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
+uniform ivec3 uWorldDim;      // fine, per-voxel grid (world resolution)
+uniform usampler3D uBricks[5];          // coarse skip grids, cell sizes given by BRICK_SIZES
+uniform sampler2D uHDRI;
+uniform sampler2D uGIPassResult;
 
-uniform usampler3D uVoxelTexArray;
-uniform ivec3 uVoxelDim;
+uniform uint uShaderConfig;
 
-uniform sampler2DArray uBlockTextures;
+uniform usampler2D uVoxelPool;
+uniform usampler3D uBlockIndices;
 
-float fogEnd = 800.0;
-float fogStart = 50.0;
-float shadowDistance = 250.0;
-float grassDistance = 200.0;
+const int BRICK_SIZES[5] = int[5](64, 32, 16, 8, 4);
 
-const int CHUNK_SIZE = 128;
-const int CHUNK_PWR  = 7;
-const int CHUNK_MASK = CHUNK_SIZE - 1;
+const int LEVEL_ORDER[5] = int[5](0, 1, 2, 3, 4); // sizes visited: 32, 16, 8, 6, 4
 
-const float CLOUD_BOTTOM = 700.0;
-const float CLOUD_TOP    = 900.0;
-const int CLOUD_STEPS = 18;
+uint MAX_STEPS = 256;
 
-const float CLOUD_BLOCK_SIZE = (CLOUD_TOP - CLOUD_BOTTOM) / float(CLOUD_STEPS);
+const vec3 SUN_DIR = normalize(vec3(1.0, -0.6, 0.8));
+const vec3 SUN_COLOR = vec3(1.0, 0.9, 0.75);
+vec3 SUN_COLOR_RADIANCE = SUN_COLOR * 5.0;
+const vec3 AMBIENT_COLOR = vec3(0.25, 0.35, 0.5);
 
-const int SVO_SIZE = 16;
-const int SVO_PWR  = 4;
-const int SVO_MASK = SVO_SIZE - 1;
+const uint EMPTY_CELL = 254u; // uniform empty at this brick level
+const uint MIXED_CELL = 255u; // not uniform - look at a finer level
+uint GI_SAMPLE_RANGE = 24;
+uint SHADOW_RANGE = 24;
+uint GI_SAMPLES = 6;
+const float GI_STRENGTH = 0.5;
+
+const float illumination_strength = 0.5;
+const float max_shadow = 0.02;
 
 
-const int WORLD_SIZE_X = 8;
-const int WORLD_SIZE_Y = 3;
-const int WORLD_SIZE_Z = 8;
-
-const int WORLD_VOX_X = WORLD_SIZE_X * CHUNK_SIZE;
-const int WORLD_VOX_Y = WORLD_SIZE_Y * CHUNK_SIZE;
-const int WORLD_VOX_Z = WORLD_SIZE_Z * CHUNK_SIZE;
-
-const int GODRAY_STEPS = 16;
-const float GODRAY_DENSITY = 0.015;
-const float GODRAY_DECAY = 0.9;
-const float GODRAY_INTENSITY = 5.2;
-
-const int MAX_STEPS = 500;
-const vec3 SUN_DIR = normalize(vec3(1.0, -1.0, 0.5));
-const int SHADOW_STEPS = 48;
-const float SHADOW_BIAS = 0.01;
-
-const vec3 GRASS_LIGHT_NORMAL = -SUN_DIR;
-const vec3 FOLIAGE_TINT = vec3(110.0 / 255.0, 166.0 / 255.0, 94.0 / 255.0);
-
-vec3 GetBlockNormal(int mask, ivec3 step){
-    if(mask == 0)      return vec3(-step.x, 0, 0);
-    else if(mask == 1) return vec3(0, -step.y, 0);
-    else               return vec3(0, 0, -step.z);
+const vec3 colors[20] = vec3[20]
+(
+    vec3(0.45, 0.45, 0.45), // 0  Stone
+    vec3(0.47, 0.33, 0.18), // 1  Dirt
+    vec3(0.29, 0.52, 0.17), // 2  Grass (surface)
+    vec3(0.20, 0.40, 0.12), // 3  Dark Grass
+    vec3(0.45, 0.65, 0.22), // 4  Light Grass
+    vec3(0.25, 0.48, 0.14), // 5  Tall Grass Stem
+    vec3(0.55, 0.72, 0.25), // 6  Tall Grass Tip
+    vec3(0.62, 0.58, 0.22), // 7  Dry/Golden Grass
+    vec3(0.38, 0.38, 0.36), // 8  Pebble
+    vec3(0.90, 0.82, 0.15), // 9  Flower Yellow
+    vec3(0.92, 0.92, 0.88), // 10 Flower White
+    vec3(0.80, 0.18, 0.14), // 11 Flower Red
+    vec3(0.42, 0.30, 0.16), // 12 Sub-grass Dirt
+    vec3(0.82, 0.74, 0.50), // 13 Sand
+    vec3(0.18, 0.45, 0.72), // 14 Water (shallow)
+    vec3(0.10, 0.28, 0.58), // 15 Water (deep)
+    vec3(0.18, 0.36, 0.10), // 16 Tuft Dark Base
+    vec3(0.22, 0.44, 0.13), // 17 Tuft Mid
+    vec3(0.48, 0.68, 0.20),  // 18 Tuft Tip
+    vec3(1.00, 1.00, 1.00) // snow
+);
+uint SampleVoxel(ivec3 pos)
+{
+    ivec3 blockPos = pos >> 2;                          // pos / 4
+    uint blockIdx  = texelFetch(uBlockIndices, blockPos, 0).r;
+    ivec3 local    = pos & ivec3(3);                    // pos % 4
+    int localFlat  = local.z + (local.y << 2) + (local.x << 4); // z + 4*y + 16*x
+    int poolOffset = int(blockIdx) * 64 + localFlat;
+    return texelFetch(uVoxelPool, ivec2(poolOffset & 4095, poolOffset >> 12), 0).r;
 }
-
-// util
-float hash21(vec2 p){
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
 vec3 safeDeltaDist(vec3 rd){
     const float EPS = 1e-6;
     return abs(vec3(
-        1.0 / (abs(rd.x) > EPS ? rd.x : (rd.x < 0.0 ? -EPS : EPS)),
-        1.0 / (abs(rd.y) > EPS ? rd.y : (rd.y < 0.0 ? -EPS : EPS)),
-        1.0 / (abs(rd.z) > EPS ? rd.z : (rd.z < 0.0 ? -EPS : EPS))
+        1.0 / (abs(rd.x) > EPS ? rd.x : EPS),
+        1.0 / (abs(rd.y) > EPS ? rd.y : EPS),
+        1.0 / (abs(rd.z) > EPS ? rd.z : EPS)
     ));
 }
 
-// godrays
-float ComputeGodRaysFast(vec3 ro, vec3 rd, float maxDist){
-    float stepSize = maxDist / float(GODRAY_STEPS);
-    float illum = 0.0;
-    float trans = 1.0;
-
-    for(int i=0;i<GODRAY_STEPS;i++){
-        illum += trans * GODRAY_DENSITY;
-        trans *= GODRAY_DECAY;
-    }
-    return illum;
-}
-
-
-const float ROT = 0.70710678;
-
-bool IntersectGrass(
-    vec3 ro, vec3 rd, ivec3 voxel,
-    float maxT, out float tHit, out vec3 nHit, out float alpha
-){
-    vec3 o = ro - vec3(voxel);
-
-    float bestT = maxT;
-    vec3 bestN = vec3(0.0);
-    alpha = 0.0;
-    bool hit = false;
-
-    const float W = 0.5;
-    const float ROT = 0.70710678;
-
-    float windSpeed = 2.0;
-    float windStrength = 0.15;
-    float windPhase = hash21(vec2(voxel.x, voxel.z)) * 6.28318;
-
-    ivec3 texDims = textureSize(uBlockTextures, 0); 
-    vec2 fTexDims = vec2(texDims.xy);
-
-    vec3 planes[2] = vec3[2](
-        normalize(vec3( ROT, 0.0,  ROT)),
-        normalize(vec3(-ROT, 0.0,  ROT))
+// Signed reciprocal (unlike safeDeltaDist, sign matters here) - used only
+// for the bounding-box pre-intersection below.
+vec3 safeInvDir(vec3 rd){
+    const float EPS = 1e-6;
+    return vec3(
+        1.0 / (abs(rd.x) > EPS ? rd.x : (rd.x >= 0.0 ? EPS : -EPS)),
+        1.0 / (abs(rd.y) > EPS ? rd.y : (rd.y >= 0.0 ? EPS : -EPS)),
+        1.0 / (abs(rd.z) > EPS ? rd.z : (rd.z >= 0.0 ? EPS : -EPS))
     );
-
-    for(int i = 0; i < 2; i++){
-        vec3 n = planes[i];
-        vec3 swayDir = vec3(-n.z, 0.0, n.x);
-
-        float denom = dot(rd, n);
-        if(abs(denom) < 1e-6) continue;
-
-        float t = dot(vec3(0.5) - o, n) / denom;
-        if(t <= 0.0 || t >= bestT) continue;
-
-        vec3 p = o + rd * t;
-        if(p.y < 0.0 || p.y > 1.0) continue;
-
-        float swayFactor = p.y * p.y;
-        float wave = sin(iTime * windSpeed + windPhase + float(i) * 1.57) * windStrength * swayFactor;
-        
-        vec3 pSway = p + swayDir * wave;
-        
-        float u = (dot(pSway - vec3(0.5), swayDir) / W) * 0.5 + 0.5;
-        float v = p.y;
-
-        if(u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
-        ivec2 texelCoord = ivec2(floor(vec2(u, v) * fTexDims));
-        texelCoord = clamp(texelCoord, ivec2(0), texDims.xy - 1);
-
-        vec4 texSample = texelFetch(uBlockTextures, ivec3(texelCoord, 7), 0);
-
-        if(texSample.a > 0.5) { 
-            bestT = t;
-            bestN = n;
-            alpha = 1.0;
-            hit = true;
-        }
-    }
-
-    tHit = bestT;
-    nHit = bestN;
-    return hit;
 }
 
+vec3 GetBlockNormal(int mask, ivec3 stepDir){
+    if(mask == 0)      return vec3(-stepDir.x, 0, 0);
+    else if(mask == 1) return vec3(0, -stepDir.y, 0);
+    else                return vec3(0, 0, -stepDir.z);
+}
 
-// shadow trace
-bool TraceShadow(vec3 startPos){
-    vec3 rd = -SUN_DIR;
-    vec3 posf = startPos + rd * SHADOW_BIAS;
+// Ray vs. axis-aligned box (slab method). Returns false if the ray misses
+// the box entirely, or the box is entirely behind the ray origin - in
+// either case there's no reason to start the DDA at all.
+bool IntersectBox(vec3 ro, vec3 invRd, vec3 bmin, vec3 bmax, out float tEnter, out float tExit){
+    vec3 t0 = (bmin - ro) * invRd;
+    vec3 t1 = (bmax - ro) * invRd;
+    vec3 tSmall = min(t0, t1);
+    vec3 tBig   = max(t0, t1);
+    tEnter = max(max(tSmall.x, tSmall.y), tSmall.z);
+    tExit  = min(min(tBig.x, tBig.y), tBig.z);
+    return tExit >= max(tEnter, 0.0);
+}
 
-    ivec3 mapPos = ivec3(floor(posf));
-    vec3 deltaDist = safeDeltaDist(rd);
-    ivec3 step = ivec3(rd.x>0?1:-1, rd.y>0?1:-1, rd.z>0?1:-1);
+// Reads a brick texture at the cell that contains mapPos. Same (z, y, x)
+// swap convention as the fine array, just divided down to that level's
+// cell size first.
+uint SampleBrick(usampler3D tex, ivec3 mapPos, int cellSize){
+    ivec3 brickCoord = mapPos / cellSize;
+    return texelFetch(tex, ivec3(brickCoord.z, brickCoord.y, brickCoord.x), 0).r;
+}
 
+// Advances the DDA state by exactly one fine voxel. Shared by the
+// per-voxel walk inside a "mixed" cell (previously duplicated inline).
+void StepVoxel(ivec3 stepDir, vec3 deltaDist, inout ivec3 mapPos, inout vec3 sideDist, inout int mask){
+    if(sideDist.x < sideDist.y){
+        if(sideDist.x < sideDist.z){ sideDist.x += deltaDist.x; mapPos.x += stepDir.x; mask = 0; }
+        else                       { sideDist.z += deltaDist.z; mapPos.z += stepDir.z; mask = 2; }
+    } else {
+        if(sideDist.y < sideDist.z){ sideDist.y += deltaDist.y; mapPos.y += stepDir.y; mask = 1; }
+        else                       { sideDist.z += deltaDist.z; mapPos.z += stepDir.z; mask = 2; }
+    }
+}
+
+// Jumps the ray from anywhere inside the cellSize-sized cell containing
+// mapPos straight to its far exit face, updating the DDA state as if a
+// single fine-voxel step had landed exactly there. Lets a whole empty
+// brick be skipped in one jump instead of walking it a voxel at a time.
+void JumpCell(vec3 ro, vec3 rd, ivec3 stepDir, vec3 deltaDist, int cellSize,
+              inout ivec3 mapPos, inout vec3 sideDist, inout int mask){
+    ivec3 base = (mapPos / cellSize) * cellSize;
+
+    vec3 distExit;
+    distExit.x = (stepDir.x > 0 ? float(base.x + cellSize) - ro.x : ro.x - float(base.x)) * deltaDist.x;
+    distExit.y = (stepDir.y > 0 ? float(base.y + cellSize) - ro.y : ro.y - float(base.y)) * deltaDist.y;
+    distExit.z = (stepDir.z > 0 ? float(base.z + cellSize) - ro.z : ro.z - float(base.z)) * deltaDist.z;
+
+    if(distExit.x < distExit.y){
+        mask = (distExit.x < distExit.z) ? 0 : 2;
+    } else {
+        mask = (distExit.y < distExit.z) ? 1 : 2;
+    }
+    float tExit = (mask == 0) ? distExit.x : (mask == 1) ? distExit.y : distExit.z;
+
+    vec3 jumpPos = ro + rd * (tExit + 0.0001);
+    mapPos = ivec3(floor(jumpPos));
+
+    // Snap the exited axis exactly to the cell boundary to avoid float drift
+    if(mask == 0)      mapPos.x = stepDir.x > 0 ? base.x + cellSize : base.x - 1;
+    else if(mask == 1) mapPos.y = stepDir.y > 0 ? base.y + cellSize : base.y - 1;
+    else                mapPos.z = stepDir.z > 0 ? base.z + cellSize : base.z - 1;
+
+    sideDist.x = ((stepDir.x < 0) ? (ro.x - float(mapPos.x)) : (float(mapPos.x + 1) - ro.x)) * deltaDist.x;
+    sideDist.y = ((stepDir.y < 0) ? (ro.y - float(mapPos.y)) : (float(mapPos.y + 1) - ro.y)) * deltaDist.y;
+    sideDist.z = ((stepDir.z < 0) ? (ro.z - float(mapPos.z)) : (float(mapPos.z + 1) - ro.z)) * deltaDist.z;
+}
+
+struct VoxelHit {
+    bool hit;
+    ivec3 voxel;
+    int mask;
+    ivec3 stepDir;
+    float dist;
+    uint id;
+};
+
+// Distance (from ro, in units of rd) to the face of mapPos that was just
+// entered along `mask`. Shared by both hit branches below.
+float ExitDistance(vec3 ro, vec3 rd, ivec3 mapPos, int mask, ivec3 stepDir){
+    if(mask == 0)      return (float(mapPos.x + (stepDir.x <= 0 ? 1 : 0)) - ro.x) / rd.x;
+    else if(mask == 1) return (float(mapPos.y + (stepDir.y <= 0 ? 1 : 0)) - ro.y) / rd.y;
+    else if(mask == 2) return (float(mapPos.z + (stepDir.z <= 0 ? 1 : 0)) - ro.z) / rd.z;
+    return 0.0;
+}
+
+VoxelHit TraceVoxelDDA(vec3 camRo, vec3 rd, uint maxSteps) {
+    VoxelHit result;
+    result.hit    = false;
+    result.voxel  = ivec3(0);
+    result.mask   = -1;
+    result.stepDir = ivec3(0);
+    result.dist   = 0.0;
+    result.id     = 0u;
+
+    ivec3 worldDim = uWorldDim;
+
+    vec3 invRd = safeInvDir(rd);
+    float tEnter, tExit;
+    if (!IntersectBox(camRo, invRd, vec3(0.0), vec3(worldDim), tEnter, tExit))
+        return result;
+
+    float tStart = max(tEnter, 0.0) + 0.0001;
+    vec3  ro     = camRo + rd * tStart;
+
+    ivec3 mapPos    = clamp(ivec3(floor(ro)), ivec3(0), worldDim - ivec3(1));
+    vec3  deltaDist = safeDeltaDist(rd);
+    ivec3 stepDir   = ivec3(rd.x > 0.0 ? 1 : -1,
+                            rd.y > 0.0 ? 1 : -1,
+                            rd.z > 0.0 ? 1 : -1);
     vec3 sideDist = vec3(
-        ((rd.x<0)?(posf.x-float(mapPos.x)):(float(mapPos.x+1)-posf.x))*deltaDist.x,
-        ((rd.y<0)?(posf.y-float(mapPos.y)):(float(mapPos.y+1)-posf.y))*deltaDist.y,
-        ((rd.z<0)?(posf.z-float(mapPos.z)):(float(mapPos.z+1)-posf.z))*deltaDist.z
+        ((rd.x < 0.0) ? (ro.x - float(mapPos.x)) : (float(mapPos.x + 1) - ro.x)) * deltaDist.x,
+        ((rd.y < 0.0) ? (ro.y - float(mapPos.y)) : (float(mapPos.y + 1) - ro.y)) * deltaDist.y,
+        ((rd.z < 0.0) ? (ro.z - float(mapPos.z)) : (float(mapPos.z + 1) - ro.z)) * deltaDist.z
     );
 
-    float t = 0.0;
-
-    for(int i=0;i<SHADOW_STEPS;i++){
-        // Out of world
-        if(any(lessThan(mapPos, ivec3(0))) ||
-           mapPos.x>=WORLD_VOX_X || mapPos.y>=WORLD_VOX_Y || mapPos.z>=WORLD_VOX_Z)
-            return false;
-
-        int cx = mapPos.x>>CHUNK_PWR;
-        int cy = mapPos.y>>CHUNK_PWR;
-        int cz = mapPos.z>>CHUNK_PWR;
-        int chunkIndex = cx*(WORLD_SIZE_Y*WORLD_SIZE_Z)+cz*WORLD_SIZE_Y+cy;
-
-        ivec3 localMapPos = mapPos & CHUNK_MASK;
-        uint id = texelFetch(uVoxelTexArray, ivec3(mapPos.z, mapPos.y, mapPos.x), 0).r;
-
-        // get svo sizes
-        int svoSize = 1;
-        int svoMask = 0;
-        if(id == 253u) { svoSize = 16; svoMask = 15; }  // 16
-        else if(id == 252u){ svoSize = 32; svoMask = 31; } // 32
-        else if(id == 251u){ svoSize = 64; svoMask = 63; } // 64
-        else if(id == 255u){svoSize = 128; svoMask = 127; } // 128
-
-        
-        if(svoMask != 0)
-        {
-            ivec3 regionBase = mapPos & ~svoMask;
-            vec3 boxMin = vec3(regionBase);
-            vec3 boxMax = boxMin + vec3(svoSize);
-
-            vec3 invDir = 1.0 / rd;
-            vec3 t0 = (boxMin - uCamPos) * invDir;
-            vec3 t1 = (boxMax - uCamPos) * invDir;
-
-            vec3 tsmaller = min(t0, t1);
-            vec3 tbigger  = max(t0, t1);
-
-            float tEnter = max(max(tsmaller.x, tsmaller.y), tsmaller.z);
-            float tExit  = min(min(tbigger.x, tbigger.y), tbigger.z);
-
-            if(tExit <= tEnter) continue;
-
-            // nudge into next voxel
-            float epsilon = 0.001; 
-            t = tExit + epsilon; 
-
-            vec3 jumpPos = uCamPos + rd * t;
-            mapPos = ivec3(floor(jumpPos));
-
-            sideDist = (vec3(step) * (vec3(mapPos) - uCamPos + 0.5 + vec3(step) * 0.5)) * deltaDist;
-    
-            sideDist = vec3(
-                ((rd.x < 0.0) ? (jumpPos.x - float(mapPos.x)) : (float(mapPos.x + 1.0) - jumpPos.x)) * deltaDist.x,
-                ((rd.y < 0.0) ? (jumpPos.y - float(mapPos.y)) : (float(mapPos.y + 1.0) - jumpPos.y)) * deltaDist.y,
-                ((rd.z < 0.0) ? (jumpPos.z - float(mapPos.z)) : (float(mapPos.z + 1.0) - jumpPos.z)) * deltaDist.z
-            );
-
-            continue; 
-        }
-
-
-        // Hit solid voxel
-        if(id < 251u && (id < 128u || id > 130u)) return true;
-
-        // next voxel
-        if(sideDist.x < sideDist.y){
-            if(sideDist.x < sideDist.z){ sideDist.x+=deltaDist.x; mapPos.x+=step.x; }
-            else{ sideDist.z+=deltaDist.z; mapPos.z+=step.z; }
-        }else{
-            if(sideDist.y < sideDist.z){ sideDist.y+=deltaDist.y; mapPos.y+=step.y; }
-            else{ sideDist.z+=deltaDist.z; mapPos.z+=step.z; }
-        }
-    }
-
-    return false;
-}
-
-// 3d noise, fbm
-float hash31(vec3 p){
-    p = fract(p * vec3(123.34, 456.21, 789.56));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y * p.z);
-}
-
-float noise3D_CSTM(vec3 p){
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    f = f*f*(3.0 - 2.0*f);
-
-    float n000 = hash31(i + vec3(0.0,0.0,0.0));
-    float n100 = hash31(i + vec3(1.0,0.0,0.0));
-    float n010 = hash31(i + vec3(0.0,1.0,0.0));
-    float n110 = hash31(i + vec3(1.0,1.0,0.0));
-    float n001 = hash31(i + vec3(0.0,0.0,1.0));
-    float n101 = hash31(i + vec3(1.0,0.0,1.0));
-    float n011 = hash31(i + vec3(0.0,1.0,1.0));
-    float n111 = hash31(i + vec3(1.0,1.0,1.0));
-
-    float nx00 = mix(n000, n100, f.x);
-    float nx10 = mix(n010, n110, f.x);
-    float nx01 = mix(n001, n101, f.x);
-    float nx11 = mix(n011, n111, f.x);
-
-    float nxy0 = mix(nx00, nx10, f.y);
-    float nxy1 = mix(nx01, nx11, f.y);
-
-    return mix(nxy0, nxy1, f.z);
-}
-
-float fbm3(vec3 p){
-    float v = 0.0;
-    float a = 0.5;
-    for(int i=0;i<3;i++){
-        v += noise3D_CSTM(p) * a;
-        p *= 2.0;
-        a *= 0.5;
-    }
-    return v;
-}
-
-// volumetric cloud densityx
-float SampleCloudDensity(vec3 p)
-{
-    float blockSize = CLOUD_BLOCK_SIZE;
-    vec3 blockPos = floor(p / blockSize);
-    vec3 localPos = fract(p / blockSize); 
-
-    //3d fbm
-    vec3 noisePos = blockPos * 0.04 + iTime * 0.02;
-    float density = fbm3(noisePos);
-
-    density = step(0.5, density);
-
-    float yFactor = smoothstep(CLOUD_BOTTOM, CLOUD_BOTTOM + blockSize, p.y) *
-                    smoothstep(CLOUD_TOP, CLOUD_TOP - blockSize, p.y);
-
-    return density * yFactor;
-}
-
-// ---------- main ----------
-void main(){
-
-    vec2 uv = (gl_FragCoord.xy/iResolution)*2.0-1.0;
-    uv.x *= iResolution.x/iResolution.y;
-
-    vec3 rd = normalize(uCamForward + uv.x*uCamRight + uv.y*uCamUp);
-
-    ivec3 mapPos = ivec3(floor(uCamPos));
-    vec3 deltaDist = safeDeltaDist(rd);
-    ivec3 step = ivec3(rd.x>0?1:-1, rd.y>0?1:-1, rd.z>0?1:-1);
-
-    vec3 sideDist = vec3(
-        ((rd.x<0)?(uCamPos.x-float(mapPos.x)):(float(mapPos.x+1)-uCamPos.x))*deltaDist.x,
-        ((rd.y<0)?(uCamPos.y-float(mapPos.y)):(float(mapPos.y+1)-uCamPos.y))*deltaDist.y,
-        ((rd.z<0)?(uCamPos.z-float(mapPos.z)):(float(mapPos.z+1)-uCamPos.z))*deltaDist.z
-    );
-
-    vec3 hitCol = vec3(0.0);
-    vec3 normal = vec3(0.0);
-    bool hit = false;
     int mask = -1;
-    float t = 0.0;
-    float hitDist = 0.0;
 
-    // voxel DDA
-    for(int i = 0; i < MAX_STEPS; i++){
-        // world bounds
-        if(any(lessThan(mapPos, ivec3(0))) ||
-           mapPos.x >= WORLD_VOX_X || mapPos.y >= WORLD_VOX_Y || mapPos.z >= WORLD_VOX_Z)
-            break;
+    float tMax = tExit - tStart;
 
-        int cx = mapPos.x >> CHUNK_PWR;
-        int cy = mapPos.y >> CHUNK_PWR;
-        int cz = mapPos.z >> CHUNK_PWR;
-        int chunkIndex = cx*(WORLD_SIZE_Y*WORLD_SIZE_Z) + cz*WORLD_SIZE_Y + cy;
+    ivec3 cachedMixedMin = ivec3(0x7FFFFFFF);
+    ivec3 cachedMixedMax = ivec3(-1);
+    ivec3 cachedEmptyMin = ivec3(0x7FFFFFFF);
+    ivec3 cachedEmptyMax = ivec3(-1);
+    int   cachedEmptySize = 1;
 
-        ivec3 localMapPos = mapPos & CHUNK_MASK;
+    float curT = 0.0;
 
-        int layer = chunkIndex;
+    for (int i = 0; i < maxSteps; i++) {
 
-        uint id = texelFetch(uVoxelTexArray, ivec3(mapPos.z, mapPos.y, mapPos.x), 0).r;
+        if (curT > tMax) break;
 
-        // get svo size for voxel
-        int svoSize = 1;
-        int svoMask = 0;
-        if(id == 253u) { svoSize = 16; svoMask = 15; }  // 16
-        else if(id == 252u){ svoSize = 32; svoMask = 31; } // 32
-        else if(id == 251u){ svoSize = 64; svoMask = 63; } // 64
-        else if(id == 255u){svoSize = 128; svoMask = 127; } // 128
+        if (all(greaterThanEqual(mapPos, cachedEmptyMin)) &&
+            all(lessThanEqual(mapPos,    cachedEmptyMax))) {
 
-        
-        if(svoMask != 0)
-        {
-            ivec3 regionBase = mapPos & ~svoMask;
-    
-            vec3 distExit;
-            distExit.x = (step.x > 0 ? float(regionBase.x + svoSize) - uCamPos.x : uCamPos.x - float(regionBase.x)) * deltaDist.x;
-            distExit.y = (step.y > 0 ? float(regionBase.y + svoSize) - uCamPos.y : uCamPos.y - float(regionBase.y)) * deltaDist.y;
-            distExit.z = (step.z > 0 ? float(regionBase.z + svoSize) - uCamPos.z : uCamPos.z - float(regionBase.z)) * deltaDist.z;
-
-
-            float tExit;
-            if (distExit.x < distExit.y) {
-                if (distExit.x < distExit.z) { mask = 0; tExit = distExit.x; }
-                else                         { mask = 2; tExit = distExit.z; }
-            } else {
-                if (distExit.y < distExit.z) { mask = 1; tExit = distExit.y; }
-                else                         { mask = 2; tExit = distExit.z; }
-            }
-            vec3 jumpPos = uCamPos + rd * (tExit + 0.0001);
-            mapPos = ivec3(floor(jumpPos));
-    
-            if (mask == 0) mapPos.x = step.x > 0 ? regionBase.x + svoSize : regionBase.x - 1;
-            else if (mask == 1) mapPos.y = step.y > 0 ? regionBase.y + svoSize : regionBase.y - 1;
-            else mapPos.z = step.z > 0 ? regionBase.z + svoSize : regionBase.z - 1;
-
-            sideDist.x = ((step.x < 0) ? (uCamPos.x - float(mapPos.x)) : (float(mapPos.x + 1) - uCamPos.x)) * deltaDist.x;
-            sideDist.y = ((step.y < 0) ? (uCamPos.y - float(mapPos.y)) : (float(mapPos.y + 1) - uCamPos.y)) * deltaDist.y;
-            sideDist.z = ((step.z < 0) ? (uCamPos.z - float(mapPos.z)) : (float(mapPos.z + 1) - uCamPos.z)) * deltaDist.z;
-            
-
+            JumpCell(ro, rd, stepDir, deltaDist, cachedEmptySize, mapPos, sideDist, mask);
+            curT = min(sideDist.x, min(sideDist.y, sideDist.z));
             continue;
         }
 
-        // grass intersection
+        if (all(greaterThanEqual(mapPos, cachedMixedMin)) &&
+            all(lessThanEqual(mapPos,    cachedMixedMax))) {
+            uint fineId = SampleVoxel(mapPos);
+            if (fineId < EMPTY_CELL) {
+                result.hit     = true;
+                result.voxel   = mapPos;
+                result.mask    = mask;
+                result.stepDir = stepDir;
+                result.dist    = tStart + ExitDistance(ro, rd, mapPos, mask, stepDir);
+                result.id      = fineId;
+                return result;
+            }
 
-        bool isGrass = id == 128u || id == 129u || id == 130u;
-        if(isGrass && (distance(vec3(mapPos), uCamPos) < grassDistance)){
-            float tg; vec3 gN; float ga;
-            vec3 grassCol = vec3(0.0);
-            float accumAlpha = 0.0;
-            float firstHitT = 0.0;
+            vec3 sd = sideDist;
 
-            if(IntersectGrass(uCamPos, rd, mapPos, 1000.0, tg, gN, ga)){
-                vec3 hitPos = uCamPos + rd * tg;
-                vec3 p1 = hitPos - vec3(mapPos); 
-
-                vec3 swayDir1 = vec3(-gN.z, 0.0, gN.x);
-                float windPhase1 = hash21(vec2(mapPos.x, mapPos.z)) * 6.28318;
-    
-                float planeIdx1 = (dot(gN, normalize(vec3(ROT, 0.0, ROT))) > 0.9) ? 0.0 : 1.0; 
-
-                float wave1 = sin(iTime * 2.0 + windPhase1 + planeIdx1 * 1.57) * 0.15 * (p1.y * p1.y);
-                vec3 pSway1 = p1 + swayDir1 * wave1;
-
-                float u1 = (dot(pSway1 - vec3(0.5), swayDir1) / 0.5) * 0.5 + 0.5;
-                float v1 = p1.y;
-
-                ivec3 texDims = textureSize(uBlockTextures, 0);
-                ivec2 pixelCoord1 = ivec2(floor(vec2(u1, v1) * vec2(texDims.xy)));
-                pixelCoord1 = clamp(pixelCoord1, ivec2(0), texDims.xy - 1);
-
-                vec4 texSample = texelFetch(uBlockTextures, ivec3(pixelCoord1, int(id)), 0);
-
-                grassCol += texSample.rgb * texSample.a * FOLIAGE_TINT;
-                accumAlpha += texSample.a;
-                firstHitT = tg;
-
-                // second pass if not opaque
-                if(texSample.a < 0.99){
-                    float tg2; vec3 gN2; float ga2;
-                    vec3 ro2 = uCamPos + rd * (tg + 0.002);
-    
-                    if(IntersectGrass(ro2, rd, mapPos, 1000.0, tg2, gN2, ga2)){
-                        vec3 hitPos2 = ro2 + rd * tg2;
-                        vec3 p2 = hitPos2 - vec3(mapPos);
-        
-                        vec3 swayDir2 = vec3(-gN2.z, 0.0, gN2.x);
-                        float windPhase2 = hash21(vec2(mapPos.x, mapPos.z)) * 6.28318;
-                        // plane 0 or 1 based on normal
-                        float planeIdx = (abs(gN2.x - ROT) < 0.01) ? 0.0 : 1.0; 
-        
-                        float wave2 = sin(iTime * 2.0 + windPhase2 + planeIdx * 1.57) * 0.15 * (p2.y * p2.y);
-                        vec3 pSway2 = p2 + swayDir2 * wave2;
-
-                        float u2 = (dot(pSway2 - vec3(0.5), swayDir2) / 0.5) * 0.5 + 0.5;
-                        float v2 = p2.y;
-
-                        ivec3 texDims = textureSize(uBlockTextures, 0);
-                        ivec2 pixelCoord2 = ivec2(floor(vec2(u2, v2) * vec2(texDims.xy)));
-                        pixelCoord2 = clamp(pixelCoord2, ivec2(0), texDims.xy - 1);
-
-                        vec4 texSample2 = texelFetch(uBlockTextures, ivec3(pixelCoord2, int(id)), 0);
-        
-                        float a2 = texSample2.a * (1.0 - accumAlpha);
-                        grassCol += texSample2.rgb * a2 * FOLIAGE_TINT;
-                        accumAlpha += a2;
-                    }
-                }
-
-                    hitCol = mix(hitCol, grassCol, accumAlpha);
-                    if(accumAlpha >= 0.99){
-                        hit = true;
-                        hitDist = firstHitT;
-                        normal = GRASS_LIGHT_NORMAL;
-                        break;
-                    }
-                }
+            bool xWin = sd.x < sd.y && sd.x < sd.z;
+            bool yWin = !xWin && sd.y < sd.z;
+            ivec3 step = xWin ? ivec3(stepDir.x, 0, 0)
+                       : yWin ? ivec3(0, stepDir.y, 0)
+                              : ivec3(0, 0, stepDir.z);
+            vec3 inc = xWin ? vec3(deltaDist.x, 0.0, 0.0)
+                     : yWin ? vec3(0.0, deltaDist.y, 0.0)
+                            : vec3(0.0, 0.0, deltaDist.z);
+            mask     = xWin ? 0 : yWin ? 1 : 2;
+            sideDist += inc;
+            mapPos   += step;
+            curT      = min(sideDist.x, min(sideDist.y, sideDist.z));
+            continue;
         }
-        else if(id < 251u && !isGrass) {
-            hit = true;
-    
-            normal = GetBlockNormal(mask, step);
 
-            if (mask == 0)      hitDist = (float(mapPos.x + (step.x <= 0 ? 1 : 0)) - uCamPos.x) / rd.x;
-            else if (mask == 1) hitDist = (float(mapPos.y + (step.y <= 0 ? 1 : 0)) - uCamPos.y) / rd.y;
-            else                hitDist = (float(mapPos.z + (step.z <= 0 ? 1 : 0)) - uCamPos.z) / rd.z;
+        int  emptyJumpSize = 0;
+        bool foundEmpty    = false;
 
-            vec3 hitPos = uCamPos + rd * (hitDist);
-            vec3 local = fract(hitPos);
-            vec2 texUV = (mask==0) ? local.zy : (mask==1) ? local.xz : local.xy;
+        uint id0 = SampleBrick(uBricks[LEVEL_ORDER[0]], mapPos, BRICK_SIZES[LEVEL_ORDER[0]]);
+        if (id0 == EMPTY_CELL) {
+            emptyJumpSize = BRICK_SIZES[LEVEL_ORDER[0]];
+            foundEmpty    = true;
+            cachedEmptyMin  = (mapPos / emptyJumpSize) * emptyJumpSize;
+            cachedEmptyMax  = cachedEmptyMin + ivec3(emptyJumpSize - 1);
+            cachedEmptySize = emptyJumpSize;
+        }
 
-            if(mask == 0){ // X face
-                texUV = local.zy;
-                if(step.x < 0) texUV.x = 1.0 - texUV.x;
-            }
-            else if(mask == 1){ // Y face
-                texUV = local.xz;
-                if(step.y < 0) texUV.y = 1.0 - texUV.y;
-            }
-            else{ // Z face
-                texUV = local.xy;
-                if(step.z > 0) texUV.x = 1.0 - texUV.x;
-            }
+        if (!foundEmpty) {
+        uint id1 = SampleBrick(uBricks[LEVEL_ORDER[1]], mapPos, BRICK_SIZES[LEVEL_ORDER[1]]);
+        if (id1 == EMPTY_CELL) {
+            emptyJumpSize = BRICK_SIZES[LEVEL_ORDER[1]];
+            foundEmpty    = true;
+            cachedEmptyMin  = (mapPos / emptyJumpSize) * emptyJumpSize;
+            cachedEmptyMax  = cachedEmptyMin + ivec3(emptyJumpSize - 1);
+            cachedEmptySize = emptyJumpSize;
+        }}
 
-            float maxMip = float(textureQueryLevels(uBlockTextures) - 1);
-            float sharpness = 2.0;
-            float K = (1.0 / iResolution.y) * sharpness;
-            float angleCorrection = max(abs(dot(rd, normal)), 0.001);
-            float footprint = (hitDist * K) / angleCorrection;
+        if (!foundEmpty) {
+        uint id2 = SampleBrick(uBricks[LEVEL_ORDER[2]], mapPos, BRICK_SIZES[LEVEL_ORDER[2]]);
+        if (id2 == EMPTY_CELL) {
+            emptyJumpSize = BRICK_SIZES[LEVEL_ORDER[2]];
+            foundEmpty    = true;
+            cachedEmptyMin  = (mapPos / emptyJumpSize) * emptyJumpSize;
+            cachedEmptyMax  = cachedEmptyMin + ivec3(emptyJumpSize - 1);
+            cachedEmptySize = emptyJumpSize;
+        }}
 
+        if (!foundEmpty) {
+        uint id3 = SampleBrick(uBricks[LEVEL_ORDER[3]], mapPos, BRICK_SIZES[LEVEL_ORDER[3]]);
+        if (id3 == EMPTY_CELL) {
+            emptyJumpSize = BRICK_SIZES[LEVEL_ORDER[3]];
+            foundEmpty    = true;
+            cachedEmptyMin  = (mapPos / emptyJumpSize) * emptyJumpSize;
+            cachedEmptyMax  = cachedEmptyMin + ivec3(emptyJumpSize - 1);
+            cachedEmptySize = emptyJumpSize;
+        }}
 
-            float mip = log2(footprint * vec2(textureSize(uBlockTextures, 0)).x);
-            mip = clamp(mip, 0.0, maxMip);
-            int mipLevel = int(floor(mip));
+        if (!foundEmpty) {
+        uint id4 = SampleBrick(uBricks[LEVEL_ORDER[4]], mapPos, BRICK_SIZES[LEVEL_ORDER[4]]);
+        if (id4 == EMPTY_CELL) {
+            emptyJumpSize = BRICK_SIZES[LEVEL_ORDER[4]];
+            foundEmpty    = true;
+            cachedEmptyMin  = (mapPos / emptyJumpSize) * emptyJumpSize;
+            cachedEmptyMax  = cachedEmptyMin + ivec3(emptyJumpSize - 1);
+            cachedEmptySize = emptyJumpSize;
+        }}
 
+        if (foundEmpty) {
+            JumpCell(ro, rd, stepDir, deltaDist, emptyJumpSize, mapPos, sideDist, mask);
+            curT = min(sideDist.x, min(sideDist.y, sideDist.z));
+            continue;
+        }
 
-            ivec2 mipSize = ivec2(textureSize(uBlockTextures, mipLevel));
-            ivec2 pixelCoord = ivec2(floor(texUV * vec2(mipSize)));
-            pixelCoord = clamp(pixelCoord, ivec2(0), mipSize - 1);
+        int finestCellSize = BRICK_SIZES[LEVEL_ORDER[4]];
+        cachedMixedMin = (mapPos / finestCellSize) * finestCellSize;
+        cachedMixedMax = cachedMixedMin + ivec3(finestCellSize - 1);
 
-            vec3 texSample = texelFetch(uBlockTextures, ivec3(pixelCoord, int(id)), mipLevel).rgb;
+        uint fineId = SampleVoxel(mapPos);
+        if (fineId < EMPTY_CELL) {
+            result.hit     = true;
+            result.voxel   = mapPos;
+            result.mask    = mask;
+            result.stepDir = stepDir;
+            result.dist    = tStart + ExitDistance(ro, rd, mapPos, mask, stepDir);
+            result.id      = fineId;
+            return result;
+        }
 
-            if(id == 2u) texSample *= FOLIAGE_TINT;
+        bool xWin = sideDist.x < sideDist.y && sideDist.x < sideDist.z;
+        bool yWin = !xWin && sideDist.y < sideDist.z;
+        mask      = xWin ? 0 : yWin ? 1 : 2;
+        sideDist += xWin ? vec3(deltaDist.x, 0.0, 0.0)
+                  : yWin ? vec3(0.0, deltaDist.y, 0.0)
+                         : vec3(0.0, 0.0, deltaDist.z);
+        mapPos   += xWin ? ivec3(stepDir.x, 0, 0)
+                  : yWin ? ivec3(0, stepDir.y, 0)
+                         : ivec3(0, 0, stepDir.z);
+        curT      = min(sideDist.x, min(sideDist.y, sideDist.z));
+    }
 
-            hitCol = texSample;
+    return result;
+}
 
+VoxelHit TraceVoxelDDA_Short(vec3 camRo, vec3 rd, uint maxSteps) {
+    VoxelHit result;
+    result.hit     = false;
+    result.voxel   = ivec3(0);
+    result.mask    = -1;
+    result.stepDir = ivec3(0);
+    result.dist    = 0.0;
+    result.id      = 0u;
+
+    ivec3 worldDim = uWorldDim;
+
+    vec3  invRd = safeInvDir(rd);
+    float tEnter, tExit;
+    if (!IntersectBox(camRo, invRd, vec3(0.0), vec3(worldDim), tEnter, tExit))
+        return result;
+
+    float tStart = max(tEnter, 0.0) + 0.0001;
+    vec3  ro     = camRo + rd * tStart;
+
+    ivec3 mapPos    = clamp(ivec3(floor(ro)), ivec3(0), worldDim - ivec3(1));
+    vec3  deltaDist = safeDeltaDist(rd);
+    ivec3 stepDir   = ivec3(rd.x > 0.0 ? 1 : -1,
+                            rd.y > 0.0 ? 1 : -1,
+                            rd.z > 0.0 ? 1 : -1);
+    vec3 sideDist = vec3(
+        ((rd.x < 0.0) ? (ro.x - float(mapPos.x)) : (float(mapPos.x + 1) - ro.x)) * deltaDist.x,
+        ((rd.y < 0.0) ? (ro.y - float(mapPos.y)) : (float(mapPos.y + 1) - ro.y)) * deltaDist.y,
+        ((rd.z < 0.0) ? (ro.z - float(mapPos.z)) : (float(mapPos.z + 1) - ro.z)) * deltaDist.z
+    );
+
+    int mask = -1;
+
+    ivec3 cachedEmptyMin = ivec3(0x7FFFFFFF);
+    ivec3 cachedEmptyMax = ivec3(-1);
+
+    const int FINE_SIZE = BRICK_SIZES[LEVEL_ORDER[4]]; // just the smallest level
+
+    for (int i = 0; i < maxSteps; i++) {
+        if (any(lessThan(mapPos, ivec3(0))) || any(greaterThanEqual(mapPos, worldDim)))
             break;
+
+        // skip if inside a known empty fine cell
+        if (all(greaterThanEqual(mapPos, cachedEmptyMin)) &&
+            all(lessThanEqual(mapPos,    cachedEmptyMax)))
+        {
+            JumpCell(ro, rd, stepDir, deltaDist, FINE_SIZE, mapPos, sideDist, mask);
+            continue;
         }
-        // step to next voxel
-        if(sideDist.x < sideDist.y){
-            if(sideDist.x < sideDist.z){ t=sideDist.x; sideDist.x+=deltaDist.x; mapPos.x+=step.x; mask=0; }
-            else{ t=sideDist.z; sideDist.z+=deltaDist.z; mapPos.z+=step.z; mask=2; }
-        }else{
-            if(sideDist.y < sideDist.z){ t=sideDist.y; sideDist.y+=deltaDist.y; mapPos.y+=step.y; mask=1; }
-            else{ t=sideDist.z; sideDist.z+=deltaDist.z; mapPos.z+=step.z; mask=2; }
+
+        // check only the finest brick level
+        uint id = SampleBrick(uBricks[LEVEL_ORDER[4]], mapPos, FINE_SIZE);
+        if (id == EMPTY_CELL)
+        {
+            cachedEmptyMin = (mapPos / FINE_SIZE) * FINE_SIZE;
+            cachedEmptyMax = cachedEmptyMin + ivec3(FINE_SIZE - 1);
+            JumpCell(ro, rd, stepDir, deltaDist, FINE_SIZE, mapPos, sideDist, mask);
+            continue;
         }
+
+        // fine cell is occupied, check actual voxel
+        uint fineId = SampleVoxel(mapPos);
+        if (fineId < EMPTY_CELL)
+        {
+            result.hit     = true;
+            result.voxel   = mapPos;
+            result.mask    = mask;
+            result.stepDir = stepDir;
+            result.dist    = tStart + ExitDistance(ro, rd, mapPos, mask, stepDir);
+            result.id      = fineId;
+            return result;
+        }
+
+        StepVoxel(stepDir, deltaDist, mapPos, sideDist, mask);
     }
 
-    // 1st = bottom, 2nd = top
-    vec3 sky = mix(vec3(0.5235, 0.6490, 0.7980), vec3(0.3490, 0.5098, 0.6941), rd.y*0.7+0.5);
-    vec3 color = sky;
+    return result;
+}
 
-    float fog;
+vec3 hash22(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
 
-    if(hit){
-        vec3 hitPos = uCamPos + rd*hitDist;
-        float diff = max(dot(normal,-SUN_DIR),0.0);
+    return fract((p3.xxy + p3.yzz) * p3.xyz);
+}
 
-        float shadow;
-        if (hitDist < shadowDistance)
-        {
-            shadow = TraceShadow(hitPos)?0.25:0.9;
-        }
+vec3 RGBToHSV(vec3 c)
+{
+    float maxC = max(c.r, max(c.g, c.b));
+    float minC = min(c.r, min(c.g, c.b));
+    float delta = maxC - minC;
+
+    float h = 0.0;
+    float s = 0.0;
+    float v = maxC;
+
+    if (delta > 0.00001)
+    {
+        s = delta / maxC;
+
+        if (maxC == c.r)
+            h = (c.g - c.b) / delta;
+        else if (maxC == c.g)
+            h = 2.0 + (c.b - c.r) / delta;
         else
-        {
-            shadow = 0.9;
-        }
+            h = 4.0 + (c.r - c.g) / delta;
 
-        color = hitCol * (0.6 + diff*shadow); //* FOLIAGE_TINT;
+        h /= 6.0;
 
-        fog = clamp(exp(-(hitDist - fogEnd) * 0.05), 0.0, 1.0);
-
-        fog *= smoothstep(0.0, 1.0, (hitDist - fogEnd) / (fogStart - fogEnd));
-        color = mix(sky,color,fog);
-
+        if (h < 0.0)
+            h += 1.0;
     }
 
-    float cloudAccum = 0.0;
-    float cloudTrans = 1.0;
+    return vec3(h, s, v);
+}
 
-    if(rd.y > 0.0){
+vec3 HSVToRGB(vec3 hsv)
+{
+    float h = hsv.x * 6.0;
+    float s = hsv.y;
+    float v = hsv.z;
 
-        float t0 = (CLOUD_BOTTOM - uCamPos.y) / rd.y;
-        float t1 = (CLOUD_TOP    - uCamPos.y) / rd.y;
+    float c = v * s;
+    float x = c * (1.0 - abs(mod(h, 2.0) - 1.0));
+    float m = v - c;
 
-        if(t1 > 0.0){
+    vec3 rgb;
 
-            float start = max(t0, 0.0);
-            float end   = max(t1, 0.0);
+    if (h < 1.0)
+        rgb = vec3(c, x, 0.0);
+    else if (h < 2.0)
+        rgb = vec3(x, c, 0.0);
+    else if (h < 3.0)
+        rgb = vec3(0.0, c, x);
+    else if (h < 4.0)
+        rgb = vec3(0.0, x, c);
+    else if (h < 5.0)
+        rgb = vec3(x, 0.0, c);
+    else
+        rgb = vec3(c, 0.0, x);
 
-            // ---- DEPTH CLIP AGAINST WORLD ----
-            float maxCloudDist = hit ? hitDist : MAX_STEPS * 5;
-            end = min(end, maxCloudDist);
+    return rgb + m;
+}
 
-            if(end > start){
+vec2 HDRIDir(vec3 dir) {
+    float phi   = atan(dir.z, dir.x);          // -PI..PI
+    float theta = asin(clamp(dir.y, -1.0, 1.0)); // -PI/2..PI/2
+    return vec2(phi / (2.0 * 3.14159265) + 0.5, theta / 3.14159265 + 0.5);
+}
 
-                float stepSize = (end - start) / float(CLOUD_STEPS);
+vec3 SampleHDRI(vec3 dir) {
+    return texture(uHDRI, HDRIDir(-dir)).rgb;
+}
 
-                for(int i=0;i<CLOUD_STEPS;i++){
-                    float tCloud = start + stepSize*i;
-                    vec3 pos = uCamPos + rd*tCloud;
+vec3 fetchColorWithVar(uint id, float var, ivec3 pos)
+{
+    vec3 base = colors[id];
+    vec3 hsv = RGBToHSV(base);
 
-                    float d = SampleCloudDensity(pos);
+    vec3 hash = hash22(vec2(pos.x + pos.y * 0.3971, pos.z));
 
-                    // ---- APPLY FOG TO CLOUD SAMPLE ----
-                    float fogCloud = clamp(exp(-(tCloud - 1600) * 0.05), 0.0, 1.0);
-                    fogCloud *= smoothstep(0.0, 1.0, (tCloud - 1600) / (300 - 1600));
+    // Hue: 0-1, wraps around
+    hsv.x += (hash.x - 0.5) * var;
 
-                    d *= fogCloud;   // fade cloud density by fog
+    // Saturation: 0-1
+    hsv.y += (hash.y - 0.5) * var;
 
-                    float light = max(dot(-SUN_DIR, vec3(0,1,0)),0.0);
+    // Value/brightness: 0-1
+    hsv.z += (hash.z - 0.5) * var;
 
-                    cloudAccum += d * cloudTrans * light;
-                    cloudTrans *= (1.0 - d*0.4);
+    hsv.x = fract(hsv.x);
+    hsv.y = clamp(hsv.y, 0.0, 1.0);
+    hsv.z = clamp(hsv.z, 0.0, 1.0);
 
-                    if (cloudTrans < 0.05) break;
-                }
-            }
-        }
+    return HSVToRGB(hsv);
+}
+
+vec3 SkyColor(vec3 rd) {
+    float t = clamp(rd.y, 0.0, 1.0); // 0 = horizon, 1 = zenith
+
+    // Zenith to horizon gradient
+    vec3 zenith  = vec3(0.10, 0.35, 0.75); // deep blue
+    vec3 horizon = vec3(0.65, 0.80, 0.95); // pale blue-white
+
+    vec3 sky = mix(horizon, zenith, pow(t, 0.6));
+
+    // Below horizon: ground fog color
+    float below = clamp(-rd.y, 0.0, 1.0);
+    sky = mix(sky, vec3(0.55, 0.60, 0.62), pow(below, 0.4));
+
+    // Sun glow  wide soft halo
+    float sun = max(dot(rd, -SUN_DIR), 0.0);
+    sky += vec3(1.0, 0.6, 0.2) * pow(sun, 4.0) * 0.4;  // wide orange halo
+    sky += vec3(1.0, 0.9, 0.6) * pow(sun, 256.0) * 12.0; // tighter bright core
+    sky += vec3(1.0, 1.0, 0.9) * pow(sun, 2048.0) * 8.0; // sun disc
+
+    // Horizon haze  brightens near horizon regardless of sun direction
+    float haze = pow(1.0 - abs(rd.y), 6.0);
+    sky += vec3(0.5, 0.45, 0.4) * haze * 0.3;
+
+    return sky;
+}
+
+
+
+
+void main(){
+    uint gi_enabled = (uShaderConfig & 0xf0000000u) >> 28;
+
+    GI_SAMPLES =      ((uShaderConfig & 0x0f000000u) >> 24) + 1;
+    MAX_STEPS =       (((uShaderConfig & 0x00f00000u) >> 20) << 6) + 64; // * 64
+    GI_SAMPLE_RANGE = ((uShaderConfig & 0x000f0000u) >> 16) << 2; // * 4
+
+
+    SHADOW_RANGE = GI_SAMPLE_RANGE;
+
+    GI_SAMPLES = gi_enabled == 1 ? GI_SAMPLES : 0;
+
+    vec2 fragCoord = gl_FragCoord.xy;
+    vec2 screen_uv = fragCoord / iResolution;
+
+    vec2 uv = screen_uv * 2.0 - 1.0;
+    uv.x *= iResolution.x / iResolution.y;
+
+    vec3 rd = normalize(
+        uCamForward +
+        uv.x * uCamRight +
+        uv.y * uCamUp
+    );
+
+    VoxelHit hit = TraceVoxelDDA(uCamPos, rd, MAX_STEPS);
+
+    if(!hit.hit){
+        vec3 sky = SkyColor(rd);
+
+        colorHistory_out = vec4(sky, 1.0);
+
+        albedo_out = vec4(sky, -1.0);
+        direct_out = vec4(sky, 1.0);
+        global_illumination_out = vec4(0.0, 0.0, 0.0, -1.0);
+        normal_out = vec4(0.5, 0.5, 1.0, 1.0);
+        return;
     }
 
-    vec3 cloudColor = vec3(1.0);
-    color = mix(color, cloudColor, cloudAccum * 0.6);
 
-    float maxRay = hit?hitDist:float(MAX_STEPS);
-    float god = ComputeGodRaysFast(uCamPos,rd,maxRay);
-    god *= pow(max(dot(rd,-SUN_DIR),0.0),3.0);
-    god *= smoothstep(0.0,1.0,maxRay/80.0);
 
-    color += vec3(1.0,0.95,0.85) * god * GODRAY_INTENSITY;
-    //color += (hash21(gl_FragCoord.xy)-0.5)*0.03;
-    color = mix(color,smoothstep(0.0,1.0,color),0.6);
-    color = pow(color,vec3(0.75));
+    vec3 normal = GetBlockNormal(hit.mask, hit.stepDir);
 
-    float vibrance = 0.12;
-    vec3 avg = vec3((color.r + color.g + color.b) / 3.0);
-    vec3 delta = color - avg;
-    color += delta * vibrance * (1.0 - abs(delta));
+    // Direct lighting
+    float sun_illumination = floor(max(dot(normal, -SUN_DIR), 0.0) * 4.0) / 4.0;
+    float sun_shadow = TraceVoxelDDA_Short(uCamPos + rd * hit.dist + normal * 0.001, -SUN_DIR, SHADOW_RANGE).hit ? max_shadow : 1.0;
 
-    FragColor = vec4(color,1.0);
+    vec3 albedo = fetchColorWithVar(hit.id, 0.01, hit.voxel);
+    vec3 direct = albedo * mix(
+        vec3(1.0),
+        vec3(sun_illumination * SUN_COLOR + SampleHDRI(normal) * 0.5),
+        illumination_strength
+    ) * sun_shadow;
+
+    colorHistory_out = vec4(0.0, 0.0, 0.0, -1.0);
+    albedo_out = vec4(albedo, 1.0);
+    direct_out = vec4(direct, 1.0);
+    global_illumination_out = vec4(texture(uGIPassResult, screen_uv).rgb, hit.dist / 2048.0);
+    normal_out = vec4(normal, 0.0);
 }

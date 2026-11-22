@@ -1,27 +1,22 @@
-0 - stone
-1 - dirt
-2 - grass
-
-
-3 - birch_log
-4 - pine_log
-
-5 - birch_leaves
-6 - pine_leaves
-
-7 - explosives
-8 - detonator
-
-128 - grass regular
-129 - grass shorter
-130 - grass shortest
-
-251 - 64x64x64 empty region
-252 - 32x32x32 empty region
-253 - 16x16x16 empty region
-254 - air
-255 - 128x128x128 empty region (whole chunk)
-
+    vec3(0.45, 0.45, 0.45), // 0  Stone
+    vec3(0.47, 0.33, 0.18), // 1  Dirt
+    vec3(0.29, 0.52, 0.17), // 2  Grass (surface)
+    vec3(0.20, 0.40, 0.12), // 3  Dark Grass
+    vec3(0.45, 0.65, 0.22), // 4  Light Grass
+    vec3(0.25, 0.48, 0.14), // 5  Tall Grass Stem
+    vec3(0.55, 0.72, 0.25), // 6  Tall Grass Tip
+    vec3(0.62, 0.58, 0.22), // 7  Dry/Golden Grass
+    vec3(0.38, 0.38, 0.36), // 8  Pebble
+    vec3(0.90, 0.82, 0.15), // 9  Flower Yellow
+    vec3(0.92, 0.92, 0.88), // 10 Flower White
+    vec3(0.80, 0.18, 0.14), // 11 Flower Red
+    vec3(0.42, 0.30, 0.16), // 12 Sub-grass Dirt
+    vec3(0.82, 0.74, 0.50), // 13 Sand
+    vec3(0.18, 0.45, 0.72), // 14 Water (shallow)
+    vec3(0.10, 0.28, 0.58), // 15 Water (deep)
+    vec3(0.18, 0.36, 0.10), // 16 Tuft Dark Base
+    vec3(0.22, 0.44, 0.13), // 17 Tuft Mid
+    vec3(0.48, 0.68, 0.20)  // 18 Tuft Tip
 
 Chunk ID from position	
 cId = (cx * worldSize + cz) * worldSize + cy

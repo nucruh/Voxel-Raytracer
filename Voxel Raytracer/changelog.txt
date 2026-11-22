@@ -1,0 +1,15 @@
+﻿VOXEL RAYTRACER
+
+v1.0.1
+	-> Rendering GI at half resolution
+	-> Implemented GI dilation for edge / sky cases
+	-> Readded Cornell box into test .exe (lowers fps, good testing environment)
+	-> Added exposure option
+	-> Added movement speed option (scroll to change)
+	-> GI historyInvalid now uses reprojection factor instead of base movement factor
+	-> GI blendAlpha is now also based on deltaTime to improve quality at lower fps
+	-> GI denoise pass also includes uShaderConfig uniform now
+	-> Position now displays world position instead of chunk position
+
+v1.0.2
+	-> /

@@ -1,16 +1,21 @@
 {
-    "0": ["Stone"],
-    "1": ["Dirt"],
-    "2": ["Grass"],
-    "3": ["Birch Log"],
-    "4": ["Pine Log"],
-    "5": ["Birch Leaves"],
-    "6": ["Pine Leaves"],
-    "7": ["Explosives"],
-    "8": ["Detonator"],
-
-    "128": ["Tall Grass", "RequiresBlock"],
-    "129": ["Medium Grass", "RequiresBlock"],
-    "130": ["Short Grass", "RequiresBlock"]
-
+    "0": [ "Stone" ],
+    "1": [ "Dirt" ],
+    "2": [ "Grass Surface" ],
+    "3": [ "Dark Grass" ],
+    "4": [ "Light Grass" ],
+    "5": [ "Tall Grass Stem" ],
+    "6": [ "Tall Grass Tip" ],
+    "7": [ "Dry Grass" ],
+    "8": [ "Pebble" ],
+    "9": [ "Yellow Flower" ],
+    "10": [ "White Flower" ],
+    "11": [ "Red Flower" ],
+    "12": [ "Sub-grass Dirt" ],
+    "13": [ "Sand" ],
+    "14": [ "Water (shallow)" ],
+    "15": [ "Water (deep)" ],
+    "16": [ "Tuft Dark Base" ],
+    "17": [ "Tuft Mid" ],
+    "18": [ "Tuft Tip" ]
 }

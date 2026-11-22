@@ -3,19 +3,13 @@ using OpenTK.Mathematics;
 using System;
 using System.Security.Cryptography;
 using static System.Runtime.InteropServices.JavaScript.JSType;
+using static Voxel_Raytracer.Config;
 
 namespace Voxel_Raytracer
 {
     public static class VoxelUtil
     {
 
-        private static Config config => Config.Instance;
-        static int width => config.width;
-        static int height => config.height;
-        static int worldSizeX => config.worldSize;
-        static int worldSizeZ => config.worldSize;
-        static int worldSizeY => config.worldHeightChunks;
-        static int chunkSize => config.chunkSize;
         static int voxelsPerChunk = chunkSize * chunkSize * chunkSize;
         private const float playerWidth = 0.2f;
         private const float playerHeight = 0.2f;
@@ -79,14 +73,14 @@ namespace Voxel_Raytracer
                 if (localZ < 0) { localZ += chunkSize; cz--; }
 
                 if (cx < 0 || cy < 0 || cz < 0 ||
-                    cx >= worldSizeX || cy >= worldSizeY || cz >= worldSizeZ)
+                    cx >= worldSize || cy >= worldHeightChunks || cz >= worldSize)
                     break;
 
                 cId = VoxelUtil.ChunkIDfromXYZ(cx, cy, cz);
                 Chunk chunk = chunks[cId];
 
                 vId = localZ + chunkSize * (localY + chunkSize * localX);
-                int blockId = chunk.voxelData[vId];
+                int blockId = chunk.voxelData![vId];
 
                 bool isGrass = blockId == 128 || blockId == 129 || blockId == 130;
                 if (blockId < 251 && (!ignoreGrass || !isGrass))
@@ -150,15 +144,18 @@ namespace Voxel_Raytracer
 
         public static bool IsLocationSolid(Vector3 pos, Chunk[] chunks, bool lookForGrass)
         {
-
             int cx = (int)Math.Floor(pos.X / chunkSize);
             int cy = (int)Math.Floor(pos.Y / chunkSize);
             int cz = (int)Math.Floor(pos.Z / chunkSize);
 
-            if (cx < 0 || cy < 0 || cz < 0 || cx >= worldSizeX || cy >= worldSizeY || cz >= worldSizeZ)
+            if (cx < 0 || cy < 0 || cz < 0 || cx >= worldSize || cy >= worldHeightChunks || cz >= worldSize)
                 return true;
 
             int cId = VoxelUtil.ChunkIDfromXYZ(cx, cy, cz);
+
+            // FIX: Prevent crash if chunk is null / ungenerated
+            if (cId < 0 || cId >= chunks.Length || chunks[cId] == null)
+                return true; // Treat ungenerated regions as solid (or false depending on game logic)
 
             int vx = (int)Math.Floor(pos.X) % chunkSize;
             int vy = (int)Math.Floor(pos.Y) % chunkSize;
@@ -170,12 +167,12 @@ namespace Voxel_Raytracer
 
             int vId = vz + chunkSize * (vy + chunkSize * vx);
 
-            int blockId = chunks[cId].voxelData[vId];
+            byte blockId = chunks[cId].voxelData![vId];
             bool isGrass = blockId == 128 || blockId == 129 || blockId == 130;
             if (!lookForGrass && isGrass)
-                return false; // grass is non-solid by default
+                return false;
 
-            return blockId < 251 && blockId != -1;
+            return blockId < 251;
         }
 
         public static bool CollidesAt(Vector3 position, Chunk[] chunks, bool lookForGrass)
@@ -203,23 +200,23 @@ namespace Voxel_Raytracer
 
         public static byte BlockIDAtID(int cId, int vId)
         {
-            return Renderer.ActiveChunks[cId].voxelData[vId];
+            return Renderer.ActiveChunks[cId].voxelData![vId];
         }
 
         public static byte BlockIDAtXYZ(int cx, int cy, int cz, int x, int y, int z)
         {
             int cId = ChunkIDfromXYZ(cx, cy, cz);
             int vId = VoxelIDfromXYZ(x, y, z);
-            return Renderer.ActiveChunks[cId].voxelData[vId];
+            return Renderer.ActiveChunks[cId].voxelData![vId];
         }
 
         public static void ChunkXYZfromChunkID(int cId,
             out int cx, out int cy, out int cz)
         {
-            cx = cId / (worldSizeY * worldSizeZ);
-            int rem = cId % (worldSizeY * worldSizeZ);
-            cz = rem / worldSizeY;
-            cy = rem % worldSizeY;
+            cx = cId / (worldHeightChunks * worldSize);
+            int rem = cId % (worldHeightChunks * worldSize);
+            cz = rem / worldHeightChunks;
+            cy = rem % worldHeightChunks;
         }
 
         public static (int, int, int) VoxelXYZfromVoxelID(int vId, out int x, out int y, out int z)
@@ -232,8 +229,8 @@ namespace Voxel_Raytracer
 
         public static int ChunkIDfromXYZ(int cx, int cy, int cz)
         {
-            return cx * (worldSizeY * worldSizeZ)
-                 + cz * worldSizeY
+            return cx * (worldHeightChunks * worldSize)
+                 + cz * worldHeightChunks
                  + cy;
         }
 
@@ -249,11 +246,11 @@ namespace Voxel_Raytracer
             if (cId < 0 || cId >= Renderer.ActiveChunks.Length || vId < 0 || vId >= voxelsPerChunk)
                 return; // out of bounds, ignore
 
-            byte oldBlock = Renderer.ActiveChunks[cId].voxelData[vId];
+            byte oldBlock = Renderer.ActiveChunks[cId].voxelData![vId];
             if (oldBlock == 251 || oldBlock == 252 || oldBlock == 253 || oldBlock == 254 || oldBlock == 255)
                 return; // no need to remove air
 
-            Renderer.ActiveChunks[cId].voxelData[vId] = 254;
+            Renderer.ActiveChunks[cId].voxelData![vId] = 254;
 
             while (Renderer.updatedVoxelPositions.Count <= cId)
                 Renderer.updatedVoxelPositions.Add(new List<int>());
@@ -289,7 +286,7 @@ namespace Voxel_Raytracer
             while (Renderer.updatedVoxelPositions.Count <= newCID)
                 Renderer.updatedVoxelPositions.Add(new List<int>());
 
-            Renderer.ActiveChunks[newCID].voxelData[newVID] = selectedBlock;
+            Renderer.ActiveChunks[newCID].voxelData![newVID] = selectedBlock;
             Renderer.updatedVoxelPositions[newCID].Add(newVID);
             Renderer.chunksUpdated.Add(newCID);
 

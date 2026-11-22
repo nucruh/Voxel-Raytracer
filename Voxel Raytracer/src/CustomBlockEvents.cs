@@ -1,15 +1,12 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Text;
+using static Voxel_Raytracer.Config;
 
 namespace Voxel_Raytracer
 {
     public class CustomBlockEvents
     {
-        private static Config config => Config.Instance;
-        static int chunkSize => config.chunkSize;
-
-
 
         public static void GrassBlockDestroyed(int vx, int vy, int vz, int cx, int cy, int cz)
         {
@@ -59,7 +56,7 @@ namespace Voxel_Raytracer
         public static void C4Activated(int voxelId, int chunkId)
         {
             Renderer.performFullSVO = true; // force full SVO rebuild, prevent partial svo optimization from being used
-            int radius = 16;
+            int radius = 80;
 
             int vx, vy, vz;
             VoxelUtil.VoxelXYZfromVoxelID(voxelId, out vx, out vy, out vz);
@@ -96,12 +93,12 @@ namespace Voxel_Raytracer
 
                         if (newCId < 0 || newCId >= Renderer.ActiveChunks.Length || newVId < 0 || newVId >= chunkSize * chunkSize * chunkSize)
                             return; // out of bounds, ignore
-                        byte oldBlock = Renderer.ActiveChunks[newCId].voxelData[newVId];
+                        //byte oldBlock = Renderer.ActiveChunks[newCId].voxelData[newVId];
 
                         VoxelUtil.Destroy(newCId, newVId);
 
-                        if (oldBlock == 7 && newVId != voxelId)
-                            C4Activated(newVId, newCId);  // chain reaction
+                        //if (oldBlock == 7 && newVId != voxelId)
+                            //C4Activated(newVId, newCId);  // chain reaction
 
 
 
