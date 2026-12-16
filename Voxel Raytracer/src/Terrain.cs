@@ -306,7 +306,7 @@ namespace Voxel_Raytracer
             start = Profiler.Start();
 
 
-    
+            
             // ── Pass 3: Vegetation ────────────────────────────────────────────────────
             for (int x = 0; x < chunkSize; x++)
                 for (int z = 0; z < chunkSize; z++)

@@ -6,7 +6,7 @@ namespace Voxel_Raytracer.src
 {
     public static class Heightmap
     {
-        static string heightmapPath = $"heightmap-{Config.seed}-{Config.worldSize}x{Config.worldSize}.hmp";
+        static string heightmapPath = $"heightmapb-{Config.seed}-{Config.worldSize}x{Config.worldSize}.hmp";
 
         public static void Draw(int side, IDictionary<(int chunkX, int chunkZ), ushort[]> chunks)
         {

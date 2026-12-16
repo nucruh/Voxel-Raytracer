@@ -43,7 +43,7 @@ uint GI_SAMPLES = 6;
 const float GI_STRENGTH = 0.5;
 
 const float illumination_strength = 0.5;
-const float max_shadow = 0.02;
+const float max_shadow = 0.05;
 
 
 const vec3 colors[20] = vec3[20]

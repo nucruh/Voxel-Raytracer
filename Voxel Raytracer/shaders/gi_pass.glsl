@@ -25,21 +25,19 @@ uniform sampler2D uGBufDepth;
 uniform sampler2D uGBufNormal;
 uniform sampler2D uPreviousGI;
 
-// Constants
-const int BRICK_SIZES[5] = int[5](64, 32, 16, 8, 4);
-const int LEVEL_ORDER[5] = int[5](0, 1, 2, 3, 4);
+// ---- Tunables ----
+#define DISOCC_SAMPLES 16u   // samples used when history is invalid (biggest perf knob; try 8)
+#define HDRI_LOD       0.0   // GI is low-frequency: with mipmaps on uHDRI try 3.0-5.0 (cheaper, less noise)
 
-uint MAX_STEPS       = 256u;
-uint GI_SAMPLE_RANGE = 24u;
-uint GI_SAMPLES      = 6u;
 const float GI_STRENGTH = 0.5;
+const float PI          = 3.14159265359;
 
-const vec3 SUN_DIR          = normalize(vec3(1.0, -0.6, 0.8));
-const vec3 SUN_COLOR        = vec3(1.0, 0.9, 0.75);
-vec3       SUN_COLOR_RADIANCE = SUN_COLOR * 5.0;
+const vec3 SUN_DIR            = normalize(vec3(1.0, -0.6, 0.8));
+const vec3 SUN_L              = -SUN_DIR;
+const vec3 SUN_INV            = 1.0 / SUN_L;          // shadow ray direction is constant -> fold at compile time
+const vec3 SUN_COLOR_RADIANCE = vec3(1.0, 0.9, 0.75) * 5.0;
 
 const uint EMPTY_CELL = 254u;
-const uint MIXED_CELL = 255u;
 
 const vec3 colors[20] = vec3[20](
     vec3(0.45, 0.45, 0.45), vec3(0.47, 0.33, 0.18), vec3(0.29, 0.52, 0.17),
@@ -51,25 +49,9 @@ const vec3 colors[20] = vec3[20](
     vec3(0.48, 0.68, 0.20), vec3(1.00, 1.00, 1.00)
 );
 
-// Shared DDA utilities
-uint SampleVoxel(ivec3 pos) {
-    ivec3 blockPos  = pos >> 2;
-    uint  blockIdx  = texelFetch(uBlockIndices, blockPos, 0).r;
-    ivec3 local     = pos & ivec3(3);
-    int   localFlat = local.z + (local.y << 2) + (local.x << 4);
-    int   poolOff   = int(blockIdx) * 64 + localFlat;
-    return texelFetch(uVoxelPool, ivec2(poolOff & 4095, poolOff >> 12), 0).r;
-}
-
-vec3 safeDeltaDist(vec3 rd) {
-    const float EPS = 1e-6;
-    return abs(vec3(
-        1.0 / (abs(rd.x) > EPS ? rd.x : EPS),
-        1.0 / (abs(rd.y) > EPS ? rd.y : EPS),
-        1.0 / (abs(rd.z) > EPS ? rd.z : EPS)
-    ));
-}
-
+// ---------------------------------------------------------------------------
+// DDA utilities (finest brick level only: 4^3 blocks, so all /4 become shifts)
+// ---------------------------------------------------------------------------
 vec3 safeInvDir(vec3 rd) {
     const float EPS = 1e-6;
     return vec3(
@@ -85,19 +67,14 @@ vec3 GetBlockNormal(int mask, ivec3 stepDir) {
     else                return vec3(0, 0, -stepDir.z);
 }
 
-bool IntersectBox(vec3 ro, vec3 invRd, vec3 bmin, vec3 bmax, out float tEnter, out float tExit) {
-    vec3 t0 = (bmin - ro) * invRd;
+bool IntersectBox(vec3 ro, vec3 invRd, vec3 bmax, out float tEnter, out float tExit) {
+    vec3 t0 = (-ro) * invRd;
     vec3 t1 = (bmax - ro) * invRd;
     vec3 tSmall = min(t0, t1);
     vec3 tBig   = max(t0, t1);
     tEnter = max(max(tSmall.x, tSmall.y), tSmall.z);
     tExit  = min(min(tBig.x,   tBig.y),   tBig.z);
     return tExit >= max(tEnter, 0.0);
-}
-
-uint SampleBrick(usampler3D tex, ivec3 mapPos, int cellSize) {
-    ivec3 bc = mapPos / cellSize;
-    return texelFetch(tex, ivec3(bc.z, bc.y, bc.x), 0).r;
 }
 
 void StepVoxel(ivec3 stepDir, vec3 deltaDist,
@@ -111,21 +88,21 @@ void StepVoxel(ivec3 stepDir, vec3 deltaDist,
     }
 }
 
-void JumpCell(vec3 ro, vec3 rd, ivec3 stepDir, vec3 deltaDist, int cellSize,
-              inout ivec3 mapPos, inout vec3 sideDist, inout int mask) {
-    ivec3 base = (mapPos / cellSize) * cellSize;
+// Jump out of the current 4x4x4 cell
+void JumpCell4(vec3 ro, vec3 rd, ivec3 stepDir, vec3 deltaDist,
+               inout ivec3 mapPos, inout vec3 sideDist, inout int mask) {
+    ivec3 base = (mapPos >> 2) << 2;
     vec3 distExit;
-    distExit.x = (stepDir.x > 0 ? float(base.x + cellSize) - ro.x : ro.x - float(base.x)) * deltaDist.x;
-    distExit.y = (stepDir.y > 0 ? float(base.y + cellSize) - ro.y : ro.y - float(base.y)) * deltaDist.y;
-    distExit.z = (stepDir.z > 0 ? float(base.z + cellSize) - ro.z : ro.z - float(base.z)) * deltaDist.z;
+    distExit.x = (stepDir.x > 0 ? float(base.x + 4) - ro.x : ro.x - float(base.x)) * deltaDist.x;
+    distExit.y = (stepDir.y > 0 ? float(base.y + 4) - ro.y : ro.y - float(base.y)) * deltaDist.y;
+    distExit.z = (stepDir.z > 0 ? float(base.z + 4) - ro.z : ro.z - float(base.z)) * deltaDist.z;
     if      (distExit.x < distExit.y) mask = (distExit.x < distExit.z) ? 0 : 2;
     else                               mask = (distExit.y < distExit.z) ? 1 : 2;
     float tExit  = (mask == 0) ? distExit.x : (mask == 1) ? distExit.y : distExit.z;
-    vec3  jumpPos = ro + rd * (tExit + 0.0001);
-    mapPos = ivec3(floor(jumpPos));
-    if      (mask == 0) mapPos.x = stepDir.x > 0 ? base.x + cellSize : base.x - 1;
-    else if (mask == 1) mapPos.y = stepDir.y > 0 ? base.y + cellSize : base.y - 1;
-    else                mapPos.z = stepDir.z > 0 ? base.z + cellSize : base.z - 1;
+    mapPos = ivec3(floor(ro + rd * (tExit + 0.0001)));
+    if      (mask == 0) mapPos.x = stepDir.x > 0 ? base.x + 4 : base.x - 1;
+    else if (mask == 1) mapPos.y = stepDir.y > 0 ? base.y + 4 : base.y - 1;
+    else                mapPos.z = stepDir.z > 0 ? base.z + 4 : base.z - 1;
     sideDist.x = ((stepDir.x < 0) ? (ro.x - float(mapPos.x)) : (float(mapPos.x + 1) - ro.x)) * deltaDist.x;
     sideDist.y = ((stepDir.y < 0) ? (ro.y - float(mapPos.y)) : (float(mapPos.y + 1) - ro.y)) * deltaDist.y;
     sideDist.z = ((stepDir.z < 0) ? (ro.z - float(mapPos.z)) : (float(mapPos.z + 1) - ro.z)) * deltaDist.z;
@@ -133,28 +110,22 @@ void JumpCell(vec3 ro, vec3 rd, ivec3 stepDir, vec3 deltaDist, int cellSize,
 
 struct VoxelHit { bool hit; ivec3 voxel; int mask; ivec3 stepDir; float dist; uint id; };
 
-// Short tracer
-VoxelHit TraceVoxelDDA_Short(vec3 camRo, vec3 rd, uint maxSteps) {
+// occlusionOnly = true -> any-hit query (shadow rays): skips distance/id work.
+VoxelHit TraceVoxelDDA_Short(vec3 camRo, vec3 rd, vec3 invRd, uint maxSteps, bool occlusionOnly) {
     VoxelHit result;
     result.hit = false; result.voxel = ivec3(0); result.mask = -1;
     result.stepDir = ivec3(0); result.dist = 0.0; result.id = 0u;
 
     ivec3 worldDim = uWorldDim;
-    vec3  invRd    = safeInvDir(rd);
     float tEnter, tExit;
-    if (!IntersectBox(camRo, invRd, vec3(0.0), vec3(worldDim), tEnter, tExit)) return result;
+    if (!IntersectBox(camRo, invRd, vec3(worldDim), tEnter, tExit)) return result;
 
-    float tStart = max(tEnter, 0.0);
+    bool  startedInside = (tEnter <= 0.0);
+    float tStart = startedInside ? 0.0 : tEnter + 0.0001;
     vec3  ro     = camRo + rd * tStart;
-    
-    // Safety nudge if we started outside the volume
-    if (tEnter > 0.0) {
-        ro += rd * 0.0001; 
-        tStart += 0.0001;
-    }
 
     ivec3 mapPos    = clamp(ivec3(floor(ro)), ivec3(0), worldDim - ivec3(1));
-    vec3  deltaDist = safeDeltaDist(rd);
+    vec3  deltaDist = abs(invRd);                       // identical to old safeDeltaDist, no second division
     ivec3 stepDir   = ivec3(rd.x > 0.0 ? 1 : -1, rd.y > 0.0 ? 1 : -1, rd.z > 0.0 ? 1 : -1);
     vec3  sideDist  = vec3(
         ((rd.x < 0.0) ? (ro.x - float(mapPos.x)) : (float(mapPos.x + 1) - ro.x)) * deltaDist.x,
@@ -163,205 +134,176 @@ VoxelHit TraceVoxelDDA_Short(vec3 camRo, vec3 rd, uint maxSteps) {
     );
     int mask = -1;
 
-    ivec3 cachedEmptyMin = ivec3(0x7FFFFFFF);
-    ivec3 cachedEmptyMax = ivec3(-1);
-    const int FINE_SIZE  = BRICK_SIZES[LEVEL_ORDER[4]];
+    bool  escaping    = startedInside;
+    // Per-block cache: brick + block-index textures are only fetched when we enter a new 4^3 block
+    ivec3 cachedBlock = ivec3(-1);
+    bool  blockEmpty  = false;
+    uint  blockIdx    = 0u;
 
-    // NEW: If we started inside the volume, arm the escaping mechanism
-    bool escaping = (tEnter <= 0.0);
+    for (uint i = 0u; i < maxSteps; i++) {
+        // single unsigned compare handles both <0 and >=dim
+        if (any(greaterThanEqual(uvec3(mapPos), uvec3(worldDim)))) break;
 
-    for (int i = 0; i < maxSteps; i++) {
-        if (any(lessThan(mapPos, ivec3(0))) || any(greaterThanEqual(mapPos, worldDim))) break;
+        ivec3 blk = mapPos >> 2;
+        if (blk != cachedBlock) {
+            cachedBlock = blk;
+            blockEmpty  = (texelFetch(uBricks[4], ivec3(blk.z, blk.y, blk.x), 0).r == EMPTY_CELL);
+            if (!blockEmpty) blockIdx = texelFetch(uBlockIndices, blk, 0).r;
+        }
 
-        if (all(greaterThanEqual(mapPos, cachedEmptyMin)) &&
-            all(lessThanEqual(mapPos,    cachedEmptyMax))) {
-            escaping = false; // Jumped through empty space, arm collisions
-            JumpCell(ro, rd, stepDir, deltaDist, FINE_SIZE, mapPos, sideDist, mask);
+        if (blockEmpty) {
+            escaping = false;
+            JumpCell4(ro, rd, stepDir, deltaDist, mapPos, sideDist, mask);
             continue;
         }
 
-        uint id = SampleBrick(uBricks[LEVEL_ORDER[4]], mapPos, FINE_SIZE);
-        if (id == EMPTY_CELL) {
-            escaping = false; // Found empty space, arm collisions
-            cachedEmptyMin = (mapPos / FINE_SIZE) * FINE_SIZE;
-            cachedEmptyMax = cachedEmptyMin + ivec3(FINE_SIZE - 1);
-            JumpCell(ro, rd, stepDir, deltaDist, FINE_SIZE, mapPos, sideDist, mask);
-            continue;
-        }
+        ivec3 local     = mapPos & ivec3(3);
+        int   poolOff   = int(blockIdx) * 64 + local.z + (local.y << 2) + (local.x << 4);
+        uint  fineId    = texelFetch(uVoxelPool, ivec2(poolOff & 4095, poolOff >> 12), 0).r;
 
-        uint fineId = SampleVoxel(mapPos);
         if (fineId < EMPTY_CELL) {
             if (!escaping) {
-                // Genuine hit registered!
-                result.hit     = true;
+                result.hit = true;
+                if (occlusionOnly) return result;
                 result.voxel   = mapPos;
                 result.mask    = mask;
                 result.stepDir = stepDir;
                 result.id      = fineId;
-                
                 if (mask == -1) {
                     result.dist = 0.0;
-                } else {
-                    // Safely calculate distance utilizing inverse direction
-                    if      (mask == 0) result.dist = tStart + (float(mapPos.x + (stepDir.x <= 0 ? 1 : 0)) - ro.x) * invRd.x;
-                    else if (mask == 1) result.dist = tStart + (float(mapPos.y + (stepDir.y <= 0 ? 1 : 0)) - ro.y) * invRd.y;
-                    else                result.dist = tStart + (float(mapPos.z + (stepDir.z <= 0 ? 1 : 0)) - ro.z) * invRd.z;
-                }
+                } else if (mask == 0) result.dist = tStart + (float(mapPos.x + (stepDir.x <= 0 ? 1 : 0)) - ro.x) * invRd.x;
+                else if   (mask == 1) result.dist = tStart + (float(mapPos.y + (stepDir.y <= 0 ? 1 : 0)) - ro.y) * invRd.y;
+                else                  result.dist = tStart + (float(mapPos.z + (stepDir.z <= 0 ? 1 : 0)) - ro.z) * invRd.z;
                 return result;
             }
-            // If escaping is true, we do nothing and let StepVoxel push us out of the geometry
         } else {
-            escaping = false; // Reached an empty fine voxel!
+            escaping = false;
         }
         StepVoxel(stepDir, deltaDist, mapPos, sideDist, mask);
     }
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
 vec3 hash22(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
     p3 += dot(p3, p3.yxz + 33.33);
     return fract((p3.xxy + p3.yzz) * p3.xyz);
 }
 
-vec3 random_hemisphere(vec3 normal, vec2 seed) {
-    vec3  rnd = hash22(seed);
-    float r1  = clamp(rnd.x, 0.0, 0.999);
-    float r2  = clamp(rnd.y, 0.0, 0.999);
-    float phi = 2.0 * 3.14159265359 * r1;
-    vec3  local_dir = vec3(cos(phi) * sqrt(r2), sin(phi) * sqrt(r2), sqrt(1.0 - r2));
-    vec3  up        = abs(normal.x) < 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0);
-    vec3  tangent   = normalize(cross(up, normal));
-    vec3  bitangent = cross(normal, tangent);
-    return normalize(tangent * local_dir.x + bitangent * local_dir.y + normal * local_dir.z);
+// Cosine-weighted hemisphere, branchless Duff et al. ONB: no cross/normalize needed,
+// result is already unit length (so no NaN/inf checks needed either).
+vec3 random_hemisphere(vec3 n, vec2 seed) {
+    vec2  r   = hash22(seed).xy;
+    float phi = 6.28318530718 * r.x;
+    float s   = sqrt(r.y);
+    vec3  l   = vec3(cos(phi) * s, sin(phi) * s, sqrt(1.0 - r.y));
+
+    float sg = n.z >= 0.0 ? 1.0 : -1.0;
+    float a  = -1.0 / (sg + n.z);
+    float b  = n.x * n.y * a;
+    vec3  t  = vec3(1.0 + sg * n.x * n.x * a, sg * b, -sg * n.x);
+    vec3  bt = vec3(b, sg + n.y * n.y * a, -n.y);
+    return t * l.x + bt * l.y + n * l.z;
 }
 
-vec2 HDRIDir(vec3 dir) {
-    float phi   = atan(dir.z, dir.x);
-    float theta = asin(clamp(dir.y, -1.0, 1.0));
-    return vec2(phi / (2.0 * 3.14159265) + 0.5, theta / 3.14159265 + 0.5);
+vec3 SampleHDRI(vec3 dir) {
+    vec3  d = -dir;
+    vec2  uv = vec2(atan(d.z, d.x) * (1.0 / (2.0 * PI)) + 0.5,
+                    asin(clamp(d.y, -1.0, 1.0)) * (1.0 / PI) + 0.5);
+    return textureLod(uHDRI, uv, HDRI_LOD).rgb;   // textureLod: no implicit derivatives in divergent loops
 }
-vec3 SampleHDRI(vec3 dir) { return texture(uHDRI, HDRIDir(-dir)).rgb; }
 
-// Main
-
+// ---------------------------------------------------------------------------
 void main() {
-    uint gi_enabled  = (uShaderConfig & 0xf0000000u) >> 28;
-    GI_SAMPLES       = ((uShaderConfig & 0x0f000000u) >> 24) + 1u;
-    GI_SAMPLE_RANGE  = ((uShaderConfig & 0x000f0000u) >> 16) << 2;
-    GI_SAMPLES       = gi_enabled == 1u ? GI_SAMPLES : 0u;
-
-    if (GI_SAMPLES == 0u) {
+    uint cfg = uShaderConfig;
+    if ((cfg >> 28) != 1u) {                       // GI disabled
         GIHistory = vec4(0.0, 0.0, 0.0, -1.0);
         return;
     }
+    uint giSamples = ((cfg >> 24) & 0xFu) + 1u;
+    uint giRange   = ((cfg >> 16) & 0xFu) << 2;
 
-    vec2 halfFragCoord = gl_FragCoord.xy;
-    vec2 gbufUV        = halfFragCoord / (iResolution * 0.5);
+    vec2 fragCoord = gl_FragCoord.xy;
+    vec2 gbufUV    = fragCoord / (iResolution * 0.5);
 
-    float dist   = texture(uGBufDepth,  gbufUV).a * 2048.0;
-    vec3  normal = texture(uGBufNormal, gbufUV).rgb;
-
+    float dist = textureLod(uGBufDepth, gbufUV, 0.0).a * 2048.0;
     if (dist <= 0.0) {
         GIHistory = vec4(0.0, 0.0, 0.0, -1.0);
         return;
     }
+    vec3 normal = textureLod(uGBufNormal, gbufUV, 0.0).rgb;
 
     vec2 uv = gbufUV * 2.0 - 1.0;
     uv.x *= iResolution.x / iResolution.y;
     vec3 rd = normalize(uCamForward + uv.x * uCamRight + uv.y * uCamUp);
 
-    vec3 gi_point = uCamPos + rd * dist + normal * 0.15;
-
-    vec3 gi_current = vec3(0.0);
-
     vec3 worldPos = uCamPos + rd * dist;
+    vec3 gi_point = worldPos + normal * 0.15;
+
+    // Reprojection
     vec4 prevClip = uPrevViewProj * vec4(worldPos, 1.0);
     vec2 prevUV   = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
-
-    // Reproject same point through current frame to get a stable reference
     vec4 currClip = uCurrViewProj * vec4(worldPos, 1.0);
     vec2 currUV   = (currClip.xy / currClip.w) * 0.5 + 0.5;
 
-    vec2 reprojOffset   = abs(prevUV - currUV);
-    float reprojMagnitude = clamp(length(reprojOffset) * 4.0, 0.0, 1.0);
+    float reprojMagnitude = clamp(length(abs(prevUV - currUV)) * 4.0, 0.0, 1.0);
+    bool  offScreen = any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0)));
 
-    bool offScreen = any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0)));
+    vec4  prev_sample = textureLod(uPreviousGI, prevUV, 0.0);
+    vec3  previous_gi = prev_sample.rgb;
+    float prevDepth   = prev_sample.a * 2048.0;
+    bool  disoccluded = abs(prevDepth - dist) > max(1.0, dist * 0.01);
 
-    vec4 prev_sample = texture(uPreviousGI, prevUV);
-    vec3 previous_gi = prev_sample.rgb;
-    float prevDepth  = prev_sample.a * 2048.0;
+    if (offScreen || disoccluded) giSamples = DISOCC_SAMPLES;
 
-    bool disoccluded = abs(prevDepth - dist) > max(1.0, dist * 0.01);
+    // ---- Trace ----
+    vec3  gi_sum  = vec3(0.0);
+    float timeOff = mod(iTime, 1000.0);
 
-    if ((offScreen || disoccluded) && GI_SAMPLES != 0)
-    {
-        GI_SAMPLES = 16;
-    }
+    for (uint i = 0u; i < giSamples; i++) {
+        float fi   = float(i);
+        vec2  seed = fragCoord + vec2(fi * 17.31, fi * 43.17) + timeOff;
+        vec3  dir  = random_hemisphere(normal, seed);
 
-    for (int i = 0; i < GI_SAMPLES; i++) {
-        vec2 seed       = halfFragCoord + vec2(float(i) * 17.31, float(i) * 43.17) + mod(iTime, 1000.0);
-        vec3 random_dir = random_hemisphere(normal, seed);
+        VoxelHit hit = TraceVoxelDDA_Short(gi_point, dir, safeInvDir(dir), giRange, false);
 
-        if (any(isnan(random_dir)) || any(isinf(random_dir))) continue;
+        if (hit.hit) {
+            vec3 hn = GetBlockNormal(hit.mask, hit.stepDir);
+            if (dot(hn, dir) > 0.0) continue;                 // backface
 
-        VoxelHit gi_hit = TraceVoxelDDA_Short(gi_point, random_dir, GI_SAMPLE_RANGE);
+            float cosSun = max(dot(hn, SUN_L), 0.0);
+            if (cosSun <= 0.0) continue;                      // facing away from sun: contribution is 0, skip shadow ray
 
-        if (gi_hit.hit) {
-            // FIXED: If ray spawned natively inside geometry, skip entirely
-            //if (gi_hit.mask == -1) continue; 
+            vec3 p2 = gi_point + dir * hit.dist + hn * 0.15;
+            if (TraceVoxelDDA_Short(p2, SUN_L, SUN_INV, giRange, true).hit) continue;
 
-            vec3 gi_normal = GetBlockNormal(gi_hit.mask, gi_hit.stepDir);
-            
-            // Culling backfaces
-            if (dot(gi_normal, random_dir) > 0.0) continue;
-
-            float gi_cos    = max(dot(gi_normal, -SUN_DIR), 0.0);
-            
-            // FIXED: Same rigid offset applied to secondary shadow traces. 
-            vec3  gi_point2 = gi_point + random_dir * gi_hit.dist + gi_normal * 0.15;
-            bool  gi_shadowed = TraceVoxelDDA_Short(gi_point2, -SUN_DIR, GI_SAMPLE_RANGE).hit;
-
-            vec3 bounced_light = colors[gi_hit.id]
-                * gi_cos
-                * (gi_shadowed ? 0.0 : 1.0)
-                * SUN_COLOR_RADIANCE;
-
-            if (any(isnan(bounced_light)) || any(isinf(bounced_light))) continue;
-            gi_current += bounced_light * 3.14159265;
+            gi_sum += colors[hit.id] * (cosSun * SUN_COLOR_RADIANCE);
         } else {
-            vec3 sky = SampleHDRI(random_dir);
+            vec3 sky = SampleHDRI(dir);
             if (any(isnan(sky)) || any(isinf(sky))) continue;
             float lum = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-            sky *= min(1.0, 2.0 / max(lum, 0.0001));
-            gi_current += sky * 3.14159265;
+            gi_sum += sky * min(1.0, 2.0 / max(lum, 0.0001));
         }
     }
 
-    gi_current /= float(GI_SAMPLES);
-    gi_current *= GI_STRENGTH;
+    // PI and strength applied once instead of per sample
+    vec3 gi_current = gi_sum * (PI * GI_STRENGTH / float(giSamples));
 
-
+    // ---- Temporal blend ----
     float historyInvalid = 1.0;
-
     if (any(isnan(previous_gi)) || any(isinf(previous_gi))) {
         previous_gi = gi_current;
     } else {
-        bool wasSky = prev_sample.a < 0.0;
-        
-        historyInvalid   = (wasSky || disoccluded || offScreen) ? 1.0 : 0.0;
+        historyInvalid = (prev_sample.a < 0.0 || disoccluded || offScreen) ? 1.0 : 0.0;
     }
-    float stillAlpha = 0.01;
-    float movingAlpha = 0.2;
 
-    float movementFactor = reprojMagnitude; // already 0..1
-    float targetAlpha = mix(stillAlpha, movingAlpha, movementFactor);
-    float blendRate = -log(1.0 - targetAlpha) * 600.0;
-    float blendAlpha = 1.0 - exp(-uDeltaTime * blendRate);
+    float targetAlpha = mix(0.007, 0.2, reprojMagnitude);
+    float blendRate   = -log(1.0 - targetAlpha) * 600.0;
+    float blendAlpha  = 1.0 - exp(-uDeltaTime * blendRate);
+    float alpha       = mix(blendAlpha, 1.0, max(reprojMagnitude, historyInvalid));
 
-    float alpha = mix(blendAlpha, 1.0, max(reprojMagnitude, historyInvalid));
-    vec3  gi    = mix(previous_gi, gi_current, alpha);
-
-    GIHistory = vec4(gi, dist / 2048.0);
-
+    GIHistory = vec4(mix(previous_gi, gi_current, alpha), dist / 2048.0);
 }

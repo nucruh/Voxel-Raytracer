@@ -1,7 +1,7 @@
 ﻿public class PlainsSettings
 {
     public double HeightMin = 4.0;
-    public double HeightMax = 84.0;
+    public double HeightMax = 384.0;
     public double WarpFreq;       // 1.0 / warpScale
     public double WarpStrength = 60.0;
     public double HillFreq;       // 1.0 / hillScale

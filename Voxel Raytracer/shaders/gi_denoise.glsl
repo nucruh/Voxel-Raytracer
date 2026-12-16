@@ -252,4 +252,5 @@ void main()
 
     color = ACESFilm(color, exposure);
     FragColor = vec4(color, gi_data.a);
+    //FragColor = vec4(direct, 1.0);
 }
